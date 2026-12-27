@@ -59,8 +59,13 @@ US_SLEEVES = {
 # Deribit sleeves: name -> (index, short % from spot, width, qty, kind)
 DERIBIT_SLEEVES = {
     "BTC_PUT": ("btc_usdc", 0.083, 5000.0, 0.7, "P"),
-    "BTC_CALL": ("btc_usdc", 0.096, 3000.0, 0.4, "C"),
-    "ETH_PUT": ("eth_usdc", 0.090, 200.0, 20.0, "P"),
+    # Wing at 56000, not 58000: the 58000 call's quoted spread is over
+    # 10% of mid and the venue refuses it (option_spread), which left
+    # the short leg to be bought back at a loss every cycle in v1.
+    "BTC_CALL": ("btc_usdc", 0.096, 1000.0, 0.4, "C"),
+    # Width 250: ETH strikes step 100 away from spot, so a 200-wide
+    # spread off 1450 lands on the unlisted 1250 strike.
+    "ETH_PUT": ("eth_usdc", 0.090, 250.0, 16.0, "P"),
 }
 
 
@@ -110,7 +115,8 @@ class Bot:
         self.state_path = os.environ.get("BOT_STATE", "bot-state.json")
         self.dry = os.environ.get("DRY_RUN") == "1"
         self.state = {"seq": 0, "sleeves": {}, "day_start": {},
-                      "locked_days": [], "reentries": {}, "flat_done": False}
+                      "locked_days": [], "reentries": {}, "flat_done": False,
+                      "failed_at": {}}
         if os.path.exists(self.state_path):
             try:
                 self.state.update(json.load(open(self.state_path)))
@@ -268,10 +274,16 @@ class Bot:
             short_k = math.ceil(spot * (1 + away) / step) * step
             long_k = short_k + width
         fmt = lambda k: f"{coin}_USDC-{DERIBIT_EXPIRY}-{int(k)}-{kind}"
-        short_sym, long_sym = fmt(short_k), fmt(long_k)
-        if not (self.instrument_ok(short_sym)
-                and self.instrument_ok(long_sym)):
-            log(name, "instruments missing", short_sym, long_sym)
+        # Listed strikes are not on a uniform grid away from spot;
+        # walk the wing toward the short strike until both legs list.
+        for _ in range(4):
+            short_sym, long_sym = fmt(short_k), fmt(long_k)
+            if self.instrument_ok(short_sym) \
+                    and self.instrument_ok(long_sym):
+                break
+            long_k += step if kind == "P" else -step
+        else:
+            log(name, "instruments missing", fmt(short_k), fmt(long_k))
             return None
         log(name, "spot", round(spot, 1), "spread", short_k, "/", long_k,
             "x", qty)
@@ -282,17 +294,25 @@ class Bot:
         return 1 if "_" in symbol else 100
 
     def open_sleeve(self, name, legs):
-        """Sell the short leg first, then buy the wing. Records credit
-        from actual fills; unwinds the short leg if the wing fails."""
+        """Buy the wing first, then sell the short leg: if the wing is
+        refused (wide quoted spread) nothing is on, and if the short
+        leg fails the wing is sold back for spread cost only. v1 sold
+        first and bled a buy-back loss every cycle on a refused wing.
+        Records credit from actual fills."""
         filled_legs = []
         credit = 0.0
-        for symbol, side, qty in legs:
+        for symbol, side, qty in reversed(legs):
             filled, avg = self.order(symbol, side, qty)
             if filled <= 0:
                 log(name, "leg failed", symbol, side)
                 for sym2, side2, qty2, _ in filled_legs:
                     self.order(sym2, "buy" if side2 == "sell" else "sell",
                                qty2)
+                # A refused leg (wide spread, unlisted strike) will
+                # still be refused in five minutes; cool down an hour
+                # instead of paying spread+fees on every cycle.
+                self.state["failed_at"][name] = time.time()
+                self.save()
                 return False
             filled_legs.append((symbol, side, filled, avg))
             sign = 1 if side == "sell" else -1
@@ -413,6 +433,8 @@ class Bot:
         for name in DERIBIT_SLEEVES:
             if name in self.state["sleeves"]:
                 continue
+            if time.time() - self.state["failed_at"].get(name, 0) < 3600:
+                continue
             if self.state["reentries"].get(name, 0) > MAX_REENTRY:
                 continue
             if self.state["reentries"].get(name, 0) >= 1 \
@@ -428,6 +450,8 @@ class Bot:
                 and et_mins < 15 * 60 + 30:
             for name in US_SLEEVES:
                 if name in self.state["sleeves"]:
+                    continue
+                if time.time() - self.state["failed_at"].get(name, 0) < 3600:
                     continue
                 if self.state["reentries"].get(name, 0) > MAX_REENTRY:
                     continue
